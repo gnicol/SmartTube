@@ -27,6 +27,8 @@ jobs:
         uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
         with:
           submodules: recursive
+          # Full history, so the update notes can list every fork commit since the last release.
+          fetch-depth: 0
 
       - name: Set up JDK 17
         uses: actions/setup-java@be666c2fcd27ec809703dec50e508c2fdc7f6654 # v5.2.0
@@ -61,6 +63,8 @@ jobs:
         env:
           RUN_NUMBER: ${{ github.run_number }}
           REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           OUT=smarttubetv/build/outputs/apk/ststable/declick
@@ -70,18 +74,20 @@ jobs:
           done
           VERSION_NAME="$(jq -r '.elements[0].versionName' "$OUT/output-metadata.json")-declick.$RUN_NUMBER"
           VERSION_CODE="$(jq -r '.elements[0].versionCode' "$OUT/output-metadata.json")"
+          UPSTREAM_NAME="$(jq -r '.elements[0].versionName' "$OUT/output-metadata.json")"
           BASE="https://github.com/$REPO/releases/download/latest-declick"
-          jq -n --arg base "$BASE" --arg name "$VERSION_NAME" --argjson code "$VERSION_CODE" \
-                --arg log "$(git log -1 --pretty=%s)" '{
-            package: {
-              downloadUrlList: [$base + "/smarttube_declick_armeabi-v7a.apk"],
-              "downloadUrlList_armeabi-v7a": [$base + "/smarttube_declick_armeabi-v7a.apk"],
-              "downloadUrlList_arm64-v8a": [$base + "/smarttube_declick_arm64-v8a.apk"],
-              "downloadUrlList_x86": [$base + "/smarttube_declick_x86.apk"]
-            },
-            ($name): { versionCode: $code, changelog: [$log] }
-          }' > dist/smarttube_declick.json
+          # The previous feed and the commit it was built from, for notes since then. Both may be missing.
+          gh release download latest-declick -p smarttube_declick.json -O prev.json --clobber 2>/dev/null || echo '{}' > prev.json
+          PREV_SHA="$(gh release view latest-declick --json body --jq .body 2>/dev/null | grep -oE '[0-9a-f]{40}' | tail -1 || true)"
+          # Upstream's stable feed, for its release notes. Same URL the stock stable app checks.
+          curl -sfL --max-time 30 https://github.com/yuliskov/SmartTubeNext/releases/download/latest/smarttube_stable2.json \
+            -o upstream.json || echo '{}' > upstream.json
+          python3 declick/release-feed.py --base "$BASE" --name "$VERSION_NAME" --code "$VERSION_CODE" \
+            --upstream-name "$UPSTREAM_NAME" --prev prev.json --prev-sha "$PREV_SHA" --upstream upstream.json \
+            > dist/smarttube_declick.json
           cat dist/smarttube_declick.json
+          # This build's notes, for the release page too.
+          jq -r --arg name "$VERSION_NAME" '.[$name].changelog[] | "- " + .' dist/smarttube_declick.json > changes.md
           echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
 
       - name: Publish release
@@ -92,7 +98,8 @@ jobs:
         # installed apps without an update feed. APKs go up before the feed that points at them.
         run: |
           set -euo pipefail
-          NOTES="Side-by-side SmartTube build with the ✦ de-clickbait button. Install smarttube_declick_armeabi-v7a.apk on Fire TV; the app updates itself from this release. Built from $GITHUB_SHA."
+          # The commit hash stays last: the sync workflow reads it from here.
+          NOTES="$(printf 'Side-by-side SmartTube build with the ✦ de-clickbait button. Install smarttube_declick_armeabi-v7a.apk on Fire TV; the app updates itself from this release.\n\n%s\n\nBuilt from %s.' "$(cat changes.md)" "$GITHUB_SHA")"
           if ! gh release view latest-declick >/dev/null 2>&1; then
             gh release create latest-declick --title "SmartTube ✦ $NAME" --target "$GITHUB_SHA" --notes "$NOTES"
           fi
